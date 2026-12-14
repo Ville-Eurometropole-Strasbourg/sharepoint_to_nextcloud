@@ -1,0 +1,6 @@
+.env
+.env.*
+!.env.example
+*.nextcloud_state.json
+*.nextcloud_state.json.tmp
+__pycache__/
