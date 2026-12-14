@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
 import zipfile
@@ -24,6 +25,15 @@ TOKEN = base64.b64encode(f"{USER}:{PASSWORD}".encode()).decode()
 FILES = f"/remote.php/dav/files/{USER}"
 UPLOADS = f"/remote.php/dav/uploads/{USER}"
 T0 = 1577836800  # 2020-01-01T00:00:00Z
+CAPABILITIES = "/ocs/v2.php/cloud/capabilities"
+STALL = 0
+SERVER_FILES = {
+    "forbidden_filenames": [".htaccess"],
+    "forbidden_filename_basenames": [],
+    "forbidden_filename_characters": ["/", "\\"],
+    "forbidden_filename_extensions": [".filepart", ".part"],
+    "chunked_upload": {"max_size": 100 * 1024 * 1024, "max_parallel_count": 5},
+}
 
 
 @dataclass
@@ -53,11 +63,15 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else b""
         headers = {k.lower(): v for k, v in self.headers.items()}
-        path = urllib.parse.unquote(self.path).rstrip("/")
+        path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
+        path = path.rstrip("/")
         received = Received(self.command, self.path, path, headers, body)
         with fake.lock:
             fake.requests.append(received)
             status, extra, payload = fake.respond(received)
+        if status == STALL:
+            time.sleep(fake.stall_seconds)
+            return
         self.send_response(status)
         for key, value in extra.items():
             self.send_header(key, value)
@@ -65,7 +79,12 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
-    do_PUT = do_MKCOL = do_MOVE = do_DELETE = do_PROPFIND = handle_any
+    do_GET = do_PUT = do_MKCOL = do_MOVE = do_DELETE = do_PROPFIND = handle_any
+
+
+class QuietServer(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        pass
 
 
 class FakeNextcloud:
@@ -78,7 +97,9 @@ class FakeNextcloud:
         self.accept_mtime = True
         self.accept_mtime_on_move = True
         self.move_mtime_offset = 0
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.capabilities = dict(SERVER_FILES)
+        self.stall_seconds = 0.5
+        self.server = QuietServer(("127.0.0.1", 0), Handler)
         self.server.fake = self
         self.thread = threading.Thread(
             target=self.server.serve_forever, args=(0.05,), daemon=True
@@ -111,6 +132,12 @@ class FakeNextcloud:
                     return fault.status, {}, b""
         handler = getattr(self, "on_" + request.method.lower())
         return handler(request)
+
+    def on_get(self, request):
+        if request.path != CAPABILITIES or self.capabilities is None:
+            return 404, {}, b""
+        data = {"ocs": {"data": {"capabilities": {"files": self.capabilities}}}}
+        return 200, {"Content-Type": "application/json"}, json.dumps(data).encode()
 
     def on_mkcol(self, request):
         if request.path in self.collections or request.path in self.files:
@@ -695,6 +722,8 @@ class ImportTests(Base):
         methods = [(r.method, r.body) for r in self.fake.requests if r.path == b_path]
         self.assertEqual(methods, [("DELETE", b""), ("PUT", b"b1"), ("PUT", b"b2")])
         self.assertIn("(1 already done)", out)
+        self.assertIn("[2/2] root / Docs", out)
+        self.assertNotIn("[1/2]", out)
         self.assertIn("root: files 2, versions 1", out)
 
         self.fake.requests.clear()
@@ -709,9 +738,13 @@ class ImportTests(Base):
             files=[lib_file("root", "Docs", "a.txt", b"a", "2020-01-01T00:00:00Z")],
         )
         self.fake.faults.append(Fault("PUT", "a.txt", 503, times=2))
-        code, _, _ = self.run_main(archive)
+        code, out, err = self.run_main(archive)
         self.assertEqual(code, 0)
         self.assertEqual(len(self.puts("root", "Docs", "a.txt")), 3)
+        self.assertIn("PUT: status 503, retry 1/3 in 0 s\n", err)
+        self.assertIn("PUT: status 503, retry 2/3 in 0 s\n", err)
+        self.assertNotIn("retry 3/3", err)
+        self.assertIn("[1/1] root / Docs", out)
 
     def test_retries_exhausted(self):
         archive = make_archive(
@@ -745,7 +778,8 @@ class ImportTests(Base):
         self.assertEqual(code, 0)
         self.assertIn("account: 207", out)
         self.assertIn("destination: 404 (will be created)", out)
-        self.assertEqual({r.method for r in self.fake.requests}, {"PROPFIND"})
+        self.assertIn("capabilities: read", out)
+        self.assertEqual({r.method for r in self.fake.requests}, {"PROPFIND", "GET"})
 
         archive = make_archive(self.dir)
         self.fake.collections.add(self.fake.file_path("d"))
@@ -755,7 +789,7 @@ class ImportTests(Base):
         self.fake.collections.add(self.fake.file_path("d", "root"))
         code, _, _ = self.run_main(archive, "--check", "--dest", "d")
         self.assertEqual(code, 2)
-        self.assertEqual({r.method for r in self.fake.requests}, {"PROPFIND"})
+        self.assertEqual({r.method for r in self.fake.requests}, {"PROPFIND", "GET"})
 
     def test_wrong_password(self):
         archive = make_archive(self.dir)
@@ -782,6 +816,258 @@ class ImportTests(Base):
         for text in self.outputs:
             self.assertNotIn(PASSWORD, text)
             self.assertNotIn(TOKEN, text)
+
+
+class ForbiddenNameTests(unittest.TestCase):
+    def test_default_rules(self):
+        rules = znc.name_rules()
+        self.assertEqual(rules.source, "default")
+        self.assertIsNone(rules.max_chunk)
+        for name in (
+            ".htaccess",
+            ".HTACCESS",
+            "CON",
+            "con.txt",
+            "Com1.tar.gz",
+            "lpt9",
+            "a\\b",
+            "a<b",
+            "a>b",
+            "a:b",
+            'x"y',
+            "a|b",
+            "q?",
+            "a*b",
+            "file.",
+            "file ",
+            "a.part",
+            "b.FILEPART",
+        ):
+            self.assertTrue(znc.is_forbidden(name, rules), name)
+        for name in ("console.txt", "contract", "a.partial", "acon", "com10", ".con"):
+            self.assertFalse(znc.is_forbidden(name, rules), name)
+
+    def test_server_rules(self):
+        rules = znc.name_rules(
+            {
+                "forbidden_filenames": ["Secret.txt"],
+                "forbidden_filename_basenames": ["FOO"],
+                "forbidden_filename_characters": ["@"],
+                "forbidden_filename_extensions": [".TMP"],
+                "chunked_upload": {"max_size": 10},
+            }
+        )
+        self.assertEqual(rules.source, "server")
+        self.assertEqual(rules.max_chunk, 10)
+        for name in ("secret.TXT", "foo.bar.doc", "Foo", "a@b", "x.tmp"):
+            self.assertTrue(znc.is_forbidden(name, rules), name)
+        for name in ("a:b", "con.txt", ".htaccess", "foo2.txt", "x.tmp.txt"):
+            self.assertFalse(znc.is_forbidden(name, rules), name)
+
+    def test_missing_or_invalid_lists(self):
+        rules = znc.name_rules(
+            {
+                "forbidden_filename_characters": "@",
+                "forbidden_filename_extensions": ["", ".x"],
+                "chunked_upload": {"max_size": "big"},
+            }
+        )
+        self.assertEqual(rules.characters, znc.name_rules().characters)
+        self.assertEqual(rules.extensions, (".x",))
+        self.assertEqual(rules.names, frozenset({".htaccess"}))
+        self.assertIsNone(rules.max_chunk)
+        self.assertFalse(znc.is_forbidden("ok.txt", rules))
+
+
+class CapabilityTests(Base):
+    def dated(self, relative, site_slug="root", container="Docs"):
+        return lib_file(site_slug, container, relative, b"x", "2020-01-01T00:00:00Z")
+
+    def test_forbidden_names_from_server(self):
+        self.fake.capabilities = {
+            "forbidden_filenames": ["Secret.txt"],
+            "forbidden_filename_basenames": ["foo"],
+            "forbidden_filename_characters": ["@"],
+            "forbidden_filename_extensions": [".tmp"],
+        }
+        names = (
+            "ok.txt",
+            "a:b.txt",
+            "Secret.TXT",
+            "foo.bar.doc",
+            "a@b.txt",
+            "x.TMP",
+            "dir@/in.txt",
+        )
+        archive = make_archive(
+            self.dir,
+            files=[self.dated(name) for name in names],
+            lists=[("root", "List@", b"x")],
+        )
+        code, out, _ = self.run_main(archive)
+        self.assertEqual(code, 0)
+        self.assertIn("capabilities: read", out)
+        uploaded = sorted(r.path.rsplit("/", 1)[1] for r in self.fake.of("PUT"))
+        self.assertEqual(uploaded, ["a:b.txt", "ok.txt"])
+        self.assertFalse(any("@" in r.path for r in self.fake.requests))
+        self.assertIn("files 2, versions 0, csv 0", out)
+        self.assertIn("forbidden_name 6", out)
+        state = self.state(archive)
+        self.assertEqual(len(state["forbidden_name"]), 6)
+        self.assertIn("sites/root/lists/List@/items.csv", state["forbidden_name"])
+        self.assertTrue(state["complete"])
+
+    def test_capabilities_unreadable(self):
+        self.fake.capabilities = None
+        archive = make_archive(
+            self.dir,
+            files=[
+                self.dated(name)
+                for name in ("ok.txt", "con.txt", "notes.part", "a:b.txt", "end.")
+            ],
+        )
+        code, out, _ = self.run_main(archive)
+        self.assertEqual(code, 0)
+        self.assertIn("capabilities: unreadable", out)
+        self.assertEqual(len(self.fake.of("GET")), 1)
+        self.assertEqual(len(self.fake.of("PUT")), 1)
+        self.assertIn("forbidden_name 4", out)
+
+    def test_forbidden_site_folder(self):
+        self.fake.capabilities = {"forbidden_filename_basenames": ["nul"]}
+        archive = make_archive(
+            self.dir,
+            sites=[site("root"), site("nul", "root")],
+            files=[self.dated("a.txt"), self.dated("b.txt", "nul")],
+        )
+        code, out, _ = self.run_main(archive)
+        self.assertEqual(code, 0)
+        self.assertFalse(any("/nul" in r.path for r in self.fake.requests))
+        self.assertIn(
+            "nul: files 0, versions 0, csv 0, attachments 0, shifted 0, "
+            "no_date 0, forbidden_name 1",
+            out,
+        )
+
+    def test_forbidden_destination(self):
+        archive = make_archive(self.dir, files=[self.dated("a.txt")])
+        code, _, err = self.run_main(archive, "--dest", "imports/old.part")
+        self.assertEqual(code, 2)
+        self.assertIn("destination contains a name forbidden", err)
+        self.assertEqual(self.fake.of("MKCOL"), [])
+
+    def test_dry_run_uses_default_lists(self):
+        archive = make_archive(
+            self.dir, files=[self.dated("ok.txt"), self.dated("aux.txt")]
+        )
+        code, out, _ = self.run_main(archive, "--dry-run", environ={})
+        self.assertEqual(code, 0)
+        self.assertIn("files 1", out)
+        self.assertIn("forbidden_name 1", out)
+        self.assertEqual(self.fake.requests, [])
+
+    def test_chunk_size_above_server_maximum(self):
+        self.fake.capabilities = {"chunked_upload": {"max_size": 50 * 1024 * 1024}}
+        archive = make_archive(self.dir, files=[self.dated("a.txt")])
+        code, _, err = self.run_main(archive)
+        self.assertEqual(code, 2)
+        self.assertIn(
+            "--chunk-size 100 exceeds the server's maximum chunk size (50 MiB", err
+        )
+        self.assertEqual(self.fake.of("MKCOL"), [])
+        self.assertEqual(self.fake.of("PUT"), [])
+        self.assertFalse(os.path.exists(znc.state_path_for(archive)))
+        code, _, _ = self.run_main(archive, "--chunk-size", "50")
+        self.assertEqual(code, 0)
+
+    def test_chunk_size_without_server_maximum(self):
+        self.fake.capabilities = {}
+        archive = make_archive(self.dir, files=[self.dated("a.txt")])
+        code, out, _ = self.run_main(archive, "--chunk-size", "5000")
+        self.assertEqual(code, 0)
+        self.assertNotIn("maximum chunk size", out)
+
+    def test_check_reports_chunk_maximum(self):
+        self.fake.capabilities = {"chunked_upload": {"max_size": 50 * 1024 * 1024}}
+        code, _, err = self.run_main("--check")
+        self.assertEqual(code, 2)
+        self.assertIn("exceeds the server's maximum chunk size", err)
+        code, out, _ = self.run_main("--check", "--chunk-size", "50")
+        self.assertEqual(code, 0)
+        self.assertIn("maximum chunk size: 50 MiB", out)
+
+
+class ProgressAndReportTests(Base):
+    def test_one_line_per_finished_entry(self):
+        archive = make_archive(
+            self.dir,
+            files=[
+                lib_file("root", "Docs", "a.txt", b"a", "2020-01-01T00:00:00Z"),
+                lib_file(
+                    "root", "Docs", "secret name.txt", b"b", "2020-01-01T00:00:00Z"
+                ),
+            ],
+            lists=[("root", "Tasks", b"x")],
+        )
+        code, out, _ = self.run_main(archive)
+        self.assertEqual(code, 0)
+        progress = [line for line in out.splitlines() if line.startswith("[")]
+        self.assertEqual(
+            progress, ["[1/3] root / Docs", "[2/3] root / Docs", "[3/3] root / _lists"]
+        )
+        self.assertNotIn("secret name", out)
+
+    def test_empty_sites_counted(self):
+        archive = make_archive(
+            self.dir,
+            sites=[site("root"), site("empty", "root"), site("listonly", "root")],
+            files=[lib_file("root", "Docs", "a.txt", b"a", "2020-01-01T00:00:00Z")],
+            lists=[("listonly", "Tasks", b"x")],
+        )
+        code, out, _ = self.run_main(archive)
+        self.assertEqual(code, 0)
+        self.assertIn("  empty: files 0, versions 0, csv 0", out)
+        self.assertIn("empty sites (no file and no list): 1", out)
+        self.assertEqual(self.state(archive)["empty_sites"], ["empty"])
+        code, out, _ = self.run_main(archive, "--dry-run")
+        self.assertEqual(code, 0)
+        self.assertIn("empty sites (no file and no list): 1", out)
+
+
+class TimeoutTests(Base):
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(znc, "TIMEOUT", 0.1)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.archive = make_archive(
+            self.dir,
+            files=[lib_file("root", "Docs", "a.txt", b"a", "2020-01-01T00:00:00Z")],
+        )
+
+    def test_timeout_retried(self):
+        self.fake.faults.append(Fault("PUT", "a.txt", STALL, times=1))
+        code, out, err = self.run_main(self.archive)
+        self.assertEqual(code, 0)
+        self.assertIn("PUT: network error (timeout after 0.1 s), retry 1/3", err)
+        self.assertEqual(len(self.puts("root", "Docs", "a.txt")), 2)
+        self.assertIn("[1/1] root / Docs", out)
+
+    def test_timeout_on_every_attempt(self):
+        self.fake.faults.append(Fault("PUT", "a.txt", STALL))
+        code, _, err = self.run_main(self.archive)
+        self.assertEqual(code, 1)
+        self.assertIn("failed after 4 attempts (network error (timeout", err)
+        self.assertEqual(len(self.puts("root", "Docs", "a.txt")), 4)
+
+    def test_timeout_on_other_methods(self):
+        for method in ("PROPFIND", "GET", "MKCOL"):
+            self.fake.faults.append(Fault(method, "/", STALL, times=1))
+        code, _, err = self.run_main(self.archive)
+        self.assertEqual(code, 0)
+        self.assertIn("PROPFIND: network error (timeout", err)
+        self.assertIn("GET: network error (timeout", err)
+        self.assertIn("MKCOL: network error (timeout", err)
 
 
 class ChunkedTests(Base):
