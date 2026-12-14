@@ -65,10 +65,10 @@ python zip_to_nextcloud.py [<archive.zip>] --check [options]
 |---|---|---|
 | `--dest PATH` | `NC_DEST` | Destination folder in the account, created if missing |
 | `--no-versions` | off | Upload current files only |
-| `--dry-run` | off | Print what would be uploaded (counts per site), no network call |
+| `--dry-run` | off | Print what would be uploaded (counts per site), no network call; forbidden names are checked with the default lists (see [Forbidden names](#forbidden-names)) |
 | `--env-file PATH` | `./.env` | Configuration file |
-| `--chunk-size MB` | `100` | Files above this size are sent in chunks of this size (5 to 5000) |
-| `--check` | | Check the connection and the destination folder, upload nothing. The archive is optional: given, it is read and its site folder and state file are checked too |
+| `--chunk-size MB` | `100` | Files above this size are sent in chunks of this size, in MiB: 5 to 5000, and at most the server's `chunked_upload.max_size` (code `2` above it) |
+| `--check` | | Check the connection, the server's capabilities (forbidden names, maximum chunk size, `--chunk-size`) and the destination folder, upload nothing. The archive is optional: given, it is read and its site folder, state file and forbidden names are checked too |
 
 Example:
 
@@ -77,7 +77,7 @@ python sharepoint_to_zip.py --root wiescol --site sicoronavirus --output ~/zips
 python zip_to_nextcloud.py ~/zips/wiescol_sicoronavirus.zip --dest ShareCan
 ```
 
-Console output is limited to site, library and list names and counts, never file contents or field values.
+Console output is limited to site, library and list names and counts, never file contents or field values. During the import it prints one line per entry done, `[<n>/<total>] <site> / <library or list>` (`_lists` for the CSV files), and one line before each retry (method, error, attempt and delay).
 
 Exit codes: `0` import complete, `1` import stopped on an error (run the same command again to resume), `2` invalid arguments, archive or configuration, or destination refused.
 
@@ -113,18 +113,37 @@ Files larger than `--chunk-size` use Nextcloud's chunked upload v2: chunks of `-
 
 Folders are created level by level (`MKCOL`); an existing folder (`405`) is accepted.
 
+## Forbidden names
+
+Before any upload, the script reads the server's capabilities (`GET /ocs/v2.php/cloud/capabilities`, section `files`) and checks every segment of every destination path (site and subsite folders, library, folders and file name):
+
+| Capability | A name is forbidden when |
+|---|---|
+| `forbidden_filenames` | it equals one of them (case-insensitive) |
+| `forbidden_filename_basenames` | its part before the first dot (not counting a leading dot) equals one of them (case-insensitive): `con` forbids `con` and `CON.txt` |
+| `forbidden_filename_characters` | it contains one of them |
+| `forbidden_filename_extensions` | it ends with one of them (case-insensitive) |
+
+An entry with a forbidden name, in its own name or in one of its folders, is not uploaded and not renamed: it is counted as `forbidden_name` in the report and its path in the archive is listed in the state file. A destination (`--dest`, `NC_DEST`) containing a forbidden name is refused (code `2`).
+
+If the capabilities cannot be read, the default lists are used: `.htaccess`; `con`, `prn`, `aux`, `nul`, `com0` to `com9`, `lpt0` to `lpt9`; `\ / < > : " | ? *`; names ending with a space, `.`, `.part` or `.filepart`. A list missing from readable capabilities is replaced by its default list. `--dry-run` always uses the default lists.
+
+`chunked_upload.max_size` is the server's maximum chunk size: a `--chunk-size` above it is refused (code `2`). Without it, the limit is 5000 MiB.
+
 ## Resume
 
-Progress is saved after each file in `<archive>.nextcloud_state.json`, next to the archive (`wiescol_sicoronavirus.nextcloud_state.json` for `wiescol_sicoronavirus.zip`): destination URL, files done, version date shifts, attachments without date, missing entries, undescribed files.
+Progress is saved after each file in `<archive>.nextcloud_state.json`, next to the archive (`wiescol_sicoronavirus.nextcloud_state.json` for `wiescol_sicoronavirus.zip`): destination URL, files done, version date shifts, attachments without date, entries with a forbidden name, missing entries, undescribed files, empty sites.
 
 - Running the same command again skips the files done. A file interrupted between two of its versions is deleted in Nextcloud (to its trash bin) and uploaded again from its first version, so that its history is not duplicated.
 - Without a state file, the import is refused if `<dest>/<site>` already exists, to avoid mixing two imports. For an archive made with `--library`, the folder checked is `<dest>/<site>/<library>`, so that several libraries of a site can be imported into the same destination.
 - A state file made for another destination is refused.
-- A failed call is retried 3 times (after 5, 15 and 45 s) on network errors and `5xx`, then the import stops with code `1`.
+- A failed call is retried 3 times (after 5, 15 and 45 s) on network errors and `5xx`, then the import stops with code `1`. A request without a response within 300 s (no data sent or received for that long) is a network error.
 
 ## Report
 
-At the end, the console and the state file give, per site: files, versions, CSV and attachments uploaded, version dates shifted, attachments without date (`no_date`), the archive's `missing` entries (files or versions SharePoint could not provide, never uploaded) and its `undescribed` files (in the archive without metadata, never uploaded). The console gives their counts; the state file lists the paths of the `missing` entries, of the `undescribed` files and of the attachments without date.
+At the end, the console and the state file give, per site: files, versions, CSV and attachments uploaded, version dates shifted, attachments without date (`no_date`), entries not uploaded because of a forbidden name (`forbidden_name`), the archive's `missing` entries (files or versions SharePoint could not provide, never uploaded) and its `undescribed` files (in the archive without metadata, never uploaded). The console gives their counts; the state file lists the paths of the `missing` entries, of the `undescribed` files, of the attachments without date and of the entries with a forbidden name.
+
+Every site of the archive has its line, with zeros when nothing was uploaded. Sites with no file and no list in the archive are counted on a last line (`empty sites`) and listed in the state file (`empty_sites`); no folder is created for them, unless one of their subsites needs it.
 
 ## Limits
 
@@ -148,6 +167,8 @@ By design:
 | `401` | Wrong `NC_USER` (compare with the WebDAV address) or app password, or app password revoked |
 | `405` on a folder | The folder exists: accepted for subfolders, refused for `<dest>/<site>` (`<dest>/<site>/<library>` for an archive made with `--library`) without a state file |
 | `507` | Quota exceeded |
+| `--chunk-size … exceeds the server's maximum chunk size` | Use a `--chunk-size` at most the size given (the server's `files.chunked_upload.max_size`) |
+| `forbidden_name` in the report | Names refused by the server (see [Forbidden names](#forbidden-names)): rename them in SharePoint or upload them by hand under another name; their paths are in the state file |
 | Fewer versions than expected in Nextcloud | Version expiry of the instance (see [Limits](#limits)), or versions listed in `missing` |
 | Certificate error | Set `NC_CA_BUNDLE` to the CA bundle of the server |
 

@@ -33,6 +33,14 @@ DATE_RE = re.compile(
     r"(Z|[+-]\d{2}:?\d{2})?",
     re.IGNORECASE,
 )
+DEFAULT_FORBIDDEN = {
+    "forbidden_filenames": [".htaccess"],
+    "forbidden_filename_basenames": ["con", "prn", "aux", "nul"]
+    + [f"com{n}" for n in range(10)]
+    + [f"lpt{n}" for n in range(10)],
+    "forbidden_filename_characters": list('\\/<>:"|?*'),
+    "forbidden_filename_extensions": [" ", ".", ".part", ".filepart"],
+}
 PROPFIND_BODY = (
     b'<?xml version="1.0" encoding="utf-8"?>'
     b'<d:propfind xmlns:d="DAV:"><d:prop><d:getlastmodified/></d:prop></d:propfind>'
@@ -64,6 +72,16 @@ class Config:
     password: str = field(repr=False)
     dest: list
     ca_bundle: str
+
+
+@dataclass
+class NameRules:
+    names: frozenset
+    basenames: frozenset
+    characters: tuple
+    extensions: tuple
+    max_chunk: int | None = None
+    source: str = "default"
 
 
 @dataclass
@@ -388,6 +406,50 @@ def open_archive(path, no_versions):
     return build_archive(path, manifest, sizes, no_versions)
 
 
+def name_rules(files=None):
+    source = "server" if isinstance(files, dict) else "default"
+    files = files if isinstance(files, dict) else {}
+
+    def values(key):
+        value = files.get(key)
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            value = DEFAULT_FORBIDDEN[key]
+        return [v for v in value if v]
+
+    chunked = files.get("chunked_upload")
+    max_chunk = chunked.get("max_size") if isinstance(chunked, dict) else None
+    if type(max_chunk) is not int or max_chunk <= 0:
+        max_chunk = None
+    return NameRules(
+        names=frozenset(v.lower() for v in values("forbidden_filenames")),
+        basenames=frozenset(v.lower() for v in values("forbidden_filename_basenames")),
+        characters=tuple(values("forbidden_filename_characters")),
+        extensions=tuple(v.lower() for v in values("forbidden_filename_extensions")),
+        max_chunk=max_chunk,
+        source=source,
+    )
+
+
+def is_forbidden(name, rules):
+    lower = name.lower()
+    dot = lower.find(".", 1)
+    basename = lower if dot == -1 else lower[:dot]
+    return (
+        lower in rules.names
+        or basename in rules.basenames
+        or any(character in name for character in rules.characters)
+        or lower.endswith(rules.extensions)
+    )
+
+
+def forbidden_jobs(archive, rules):
+    return [
+        job
+        for job in archive.jobs
+        if any(is_forbidden(segment, rules) for segment in job.target)
+    ]
+
+
 def job_counts(job):
     counts = dict.fromkeys(COUNTERS, 0)
     if job.kind == "csv":
@@ -406,12 +468,19 @@ def add_counts(totals, site, counts):
         current[name] = current.get(name, 0) + counts[name]
 
 
-def print_report(archive, counts):
+def empty_sites(archive):
+    used = {job.site for job in archive.jobs}
+    return [site["slug"] for site in archive.sites if site["slug"] not in used]
+
+
+def print_report(archive, counts, forbidden):
     print("Report:")
-    total = dict.fromkeys(COUNTERS + ("missing", "undescribed"), 0)
+    extra = ("forbidden_name", "missing", "undescribed")
+    total = dict.fromkeys(COUNTERS + extra, 0)
     for site in archive.sites:
         slug = site["slug"]
         line = dict(counts.get(slug) or dict.fromkeys(COUNTERS, 0))
+        line["forbidden_name"] = sum(1 for job in forbidden if job.site == slug)
         line["missing"] = sum(1 for m in archive.missing if m.get("site") == slug)
         line["undescribed"] = sum(
             1 for u in archive.undescribed if u.get("site") == slug
@@ -420,6 +489,7 @@ def print_report(archive, counts):
             total[name] += line.get(name, 0)
         print(f"  {slug}: " + ", ".join(f"{n} {line.get(n, 0)}" for n in total))
     print("  total: " + ", ".join(f"{n} {v}" for n, v in total.items()))
+    print(f"  empty sites (no file and no list): {len(empty_sites(archive))}")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -474,6 +544,12 @@ class ChunkReader:
             self.stream = None
 
 
+def network_problem(error):
+    if isinstance(error, TimeoutError):
+        return f"network error (timeout after {TIMEOUT} s)"
+    return "network error"
+
+
 def mtime_accepted(headers):
     return (headers.get("X-OC-MTime") or "").strip().lower() == "accepted"
 
@@ -487,6 +563,7 @@ class WebDAV:
         token = f"{config.user}:{config.password}".encode("utf-8")
         self.auth = "Basic " + base64.b64encode(token).decode("ascii")
         user = urllib.parse.quote(config.user, safe="")
+        self.base_url = config.url
         self.files_root = f"{config.url}/remote.php/dav/files/{user}"
         self.uploads_root = f"{config.url}/remote.php/dav/uploads/{user}"
         self.retry_delays = RETRY_DELAYS if retry_delays is None else retry_delays
@@ -534,9 +611,9 @@ class WebDAV:
                     raise DavError(
                         f"{method}: server certificate not trusted"
                     ) from None
-                problem = "network error"
-            except (OSError, http.client.HTTPException):
-                problem = "network error"
+                problem = network_problem(error.reason)
+            except (OSError, http.client.HTTPException) as error:
+                problem = network_problem(error)
             else:
                 if status < 500:
                     return status, response_headers, content
@@ -549,6 +626,7 @@ class WebDAV:
             print(
                 f"{method}: {problem}, retry {attempt + 1}/{attempts - 1} in {delay} s",
                 file=sys.stderr,
+                flush=True,
             )
             self.sleep(delay)
 
@@ -579,6 +657,22 @@ class WebDAV:
             return int(email.utils.parsedate_to_datetime(node.text).timestamp())
         except (TypeError, ValueError):
             return None
+
+    def capabilities(self):
+        url = f"{self.base_url}/ocs/v2.php/cloud/capabilities?format=json"
+        headers = {"OCS-APIRequest": "true", "Accept": "application/json"}
+        try:
+            status, _, content = self.request("GET", url, headers)
+        except DavError:
+            return None
+        if status != 200:
+            return None
+        try:
+            data = json.loads(content.decode("utf-8"))
+            files = data["ocs"]["data"]["capabilities"]["files"]
+        except (UnicodeDecodeError, ValueError, KeyError, TypeError):
+            return None
+        return files if isinstance(files, dict) else None
 
     def mkcol(self, segments):
         status, _, _ = self.request("MKCOL", self.file_url(segments))
@@ -686,8 +780,10 @@ def new_state(archive, destination):
         "counts": {},
         "shifts": [],
         "no_date": [],
+        "forbidden_name": [],
         "missing": archive.missing,
         "undescribed": archive.undescribed,
+        "empty_sites": empty_sites(archive),
     }
 
 
@@ -702,22 +798,46 @@ def check_account(client):
     return status
 
 
+def read_rules(client, config, chunk_size):
+    rules = name_rules(client.capabilities())
+    if rules.source == "server":
+        print("capabilities: read")
+    else:
+        print("capabilities: unreadable, default forbidden names used")
+    if rules.max_chunk is not None:
+        print(f"maximum chunk size: {rules.max_chunk / MIB:g} MiB")
+        if chunk_size > rules.max_chunk:
+            raise ConfigError(
+                f"--chunk-size {chunk_size // MIB} exceeds the server's maximum "
+                f"chunk size ({rules.max_chunk / MIB:g} MiB, "
+                "files.chunked_upload.max_size)"
+            )
+    if any(is_forbidden(segment, rules) for segment in config.dest):
+        raise RefusedError("the destination contains a name forbidden by the server")
+    return rules
+
+
 def run_dry_run(archive, chunk_size):
+    forbidden = forbidden_jobs(archive, name_rules())
+    keys = {job.key for job in forbidden}
     counts = {}
     chunked = 0
     for job in archive.jobs:
+        if job.key in keys:
+            continue
         add_counts(counts, job.site, job_counts(job))
         chunked += sum(1 for upload in job.uploads if upload.size > chunk_size)
-    print("Dry run: nothing uploaded.")
-    print_report(archive, counts)
+    print("Dry run: nothing uploaded; forbidden names checked with the default lists.")
+    print_report(archive, counts, forbidden)
     print(f"  chunked uploads: {chunked}")
     return 0
 
 
-def run_check(config, archive):
+def run_check(config, archive, chunk_size):
     client = WebDAV(config)
     status = check_account(client)
     print(f"account: {status}")
+    rules = read_rules(client, config, chunk_size)
     if config.dest:
         status, _ = client.propfind(config.dest)
         print(
@@ -734,6 +854,9 @@ def run_check(config, archive):
             raise RefusedError("the state file was made for another destination")
         print("state file: present, same destination")
     for slug, top in archive.tops:
+        if any(is_forbidden(segment, rules) for segment in top):
+            print(f"site {slug}: folder name forbidden by the server")
+            continue
         status, _ = client.propfind(config.dest + top)
         exists = status == 207
         print(f"site {slug}: folder {'exists' if exists else 'absent'}")
@@ -741,7 +864,9 @@ def run_check(config, archive):
             raise RefusedError(
                 f"the folder of site {slug} already exists in the destination"
             )
-    print(f"archive: {len(archive.jobs)} entries to upload")
+    forbidden = forbidden_jobs(archive, rules)
+    print(f"archive: {len(archive.jobs) - len(forbidden)} entries to upload")
+    print(f"forbidden names: {len(forbidden)} entries not uploaded")
     return 0
 
 
@@ -753,6 +878,9 @@ def run_import(config, archive, chunk_size):
     if state is not None and state.get("destination") != destination:
         raise RefusedError("the state file was made for another destination")
     check_account(client)
+    rules = read_rules(client, config, chunk_size)
+    forbidden = forbidden_jobs(archive, rules)
+    forbidden_keys = {job.key for job in forbidden}
 
     made = set()
 
@@ -771,24 +899,28 @@ def run_import(config, archive, chunk_size):
 
     ensure(config.dest)
     for slug, top in archive.tops:
-        ensure(config.dest + top, refuse_existing=state is None, slug=slug)
+        if not any(is_forbidden(segment, rules) for segment in top):
+            ensure(config.dest + top, refuse_existing=state is None, slug=slug)
     if state is None:
         state = new_state(archive, destination)
-        save_state(state_path, state)
+    state["forbidden_name"] = [job.key for job in forbidden]
+    save_state(state_path, state)
 
     done = set(state["done"])
-    pending = [job for job in archive.jobs if job.key not in done]
-    skipped = len(archive.jobs) - len(pending)
+    pending = [
+        job
+        for job in archive.jobs
+        if job.key not in done and job.key not in forbidden_keys
+    ]
+    skipped = len(done - forbidden_keys)
     print(
         f"{len(pending)} entries to upload from {len(archive.sites)} sites"
         + (f" ({skipped} already done)" if skipped else "")
+        + (f", {len(forbidden)} with a forbidden name" if forbidden else "")
     )
-    group = None
+    total = len(archive.jobs) - len(forbidden)
     with zipfile.ZipFile(archive.path) as zf:
-        for job in pending:
-            if (job.site, job.group) != group:
-                group = (job.site, job.group)
-                print(f"{job.site} / {job.group}")
+        for position, job in enumerate(pending, start=skipped + 1):
             target = config.dest + job.target
             try:
                 if state["in_progress"] == job.key:
@@ -814,9 +946,10 @@ def run_import(config, archive, chunk_size):
                 state["no_date"].append(job.key)
             add_counts(state["counts"], job.site, job_counts(job))
             save_state(state_path, state)
+            print(f"[{position}/{total}] {job.site} / {job.group}", flush=True)
     state["complete"] = True
     save_state(state_path, state)
-    print_report(archive, state["counts"])
+    print_report(archive, state["counts"], forbidden)
     return 0
 
 
@@ -865,7 +998,7 @@ def main(argv=None, environ=None):
             args.env_file or ".env", args.env_file is not None, environ, args.dest
         )
         if args.check:
-            return run_check(config, archive)
+            return run_check(config, archive, chunk_size)
         return run_import(config, archive, chunk_size)
     except (ConfigError, ArchiveError, RefusedError) as error:
         print(f"error: {error}", file=sys.stderr)
