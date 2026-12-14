@@ -495,7 +495,7 @@ class ImportTests(Base):
                 )
             ],
         )
-        code, out, _ = self.run_main(archive)
+        code, out, _ = self.run_main(archive, "--with-versions")
         self.assertEqual(code, 0)
         puts = self.puts("root", "Docs", "f", "report.docx")
         self.assertEqual([r.body for r in puts], [b"v1", b"v2", b"current"])
@@ -525,7 +525,7 @@ class ImportTests(Base):
                 )
             ],
         )
-        code, out, _ = self.run_main(archive)
+        code, out, _ = self.run_main(archive, "--with-versions")
         self.assertEqual(code, 0)
         mtimes = [r.headers["x-oc-mtime"] for r in self.puts("root", "Docs", "a.txt")]
         self.assertEqual(mtimes, [str(T0), str(T0 + 1), str(T0 + 2)])
@@ -543,7 +543,7 @@ class ImportTests(Base):
         self.assertEqual(code, 1)
         self.assertIn("not accepted", err)
 
-    def test_no_versions(self):
+    def test_versions_not_sent_by_default(self):
         archive = make_archive(
             self.dir,
             files=[
@@ -557,10 +557,111 @@ class ImportTests(Base):
                 )
             ],
         )
-        code, out, _ = self.run_main(archive, "--no-versions")
+        code, out, _ = self.run_main(archive)
+        self.assertEqual(code, 0)
+        puts = self.puts("root", "Docs", "a.txt")
+        self.assertEqual([r.body for r in puts], [b"c"])
+        self.assertEqual(puts[0].headers["x-oc-mtime"], str(T0 + 86400))
+        self.assertIn("versions 0, csv 0, attachments 0, shifted 0", out)
+        self.assertEqual(self.state(archive)["shifts"], [])
+
+        code, out, _ = self.run_main(archive, "--dry-run")
+        self.assertEqual(code, 0)
+        self.assertIn("files 1, versions 0", out)
+        code, out, _ = self.run_main(archive, "--dry-run", "--with-versions")
+        self.assertEqual(code, 0)
+        self.assertIn("files 1, versions 1", out)
+
+    def test_version_dates_checked_only_with_versions(self):
+        archive = make_archive(
+            self.dir,
+            files=[
+                lib_file(
+                    "root",
+                    "Docs",
+                    "a.txt",
+                    b"c",
+                    "2020-01-02T00:00:00Z",
+                    versions=[("1.0", "not a date", b"1")],
+                )
+            ],
+        )
+        code, _, err = self.run_main(archive, "--with-versions", "--dry-run")
+        self.assertEqual(code, 2)
+        self.assertIn("files[0].versions[0].created: unreadable date", err)
+        code, _, err = self.run_main(archive, "--with-versions")
+        self.assertEqual(code, 2)
+        self.assertEqual(self.fake.requests, [])
+        code, _, _ = self.run_main(archive)
         self.assertEqual(code, 0)
         self.assertEqual([r.body for r in self.puts("root", "Docs", "a.txt")], [b"c"])
-        self.assertIn("versions 0", out)
+
+    def test_resume_with_the_other_versions_option(self):
+        files = [
+            lib_file("root", "Docs", "a.txt", b"a", "2020-01-01T00:00:00Z"),
+            lib_file(
+                "root",
+                "Docs",
+                "b.txt",
+                b"b2",
+                "2020-01-03T00:00:00Z",
+                versions=[("1.0", "2020-01-02T00:00:00Z", b"b1")],
+            ),
+        ]
+        archive = make_archive(self.dir, files=files)
+        self.fake.faults.append(Fault("PUT", "b.txt", 500))
+        self.assertEqual(self.run_main(archive)[0], 1)
+        self.assertIs(self.state(archive)["with_versions"], False)
+        self.fake.faults.clear()
+        self.fake.requests.clear()
+        code, _, err = self.run_main(archive, "--with-versions")
+        self.assertEqual(code, 2)
+        self.assertIn(
+            "the import was started without --with-versions: "
+            "run it again without --with-versions",
+            err,
+        )
+        self.assertEqual(self.fake.requests, [])
+        code, _, err = self.run_main(archive, "--check", "--with-versions")
+        self.assertEqual(code, 2)
+        self.assertIn("started without --with-versions", err)
+        self.assertEqual(self.run_main(archive)[0], 0)
+
+        other = make_archive(self.dir, files=files, name="other.zip")
+        self.fake.collections.clear()
+        self.fake.collections.update({FILES, UPLOADS})
+        self.assertEqual(self.run_main(other, "--with-versions")[0], 0)
+        self.assertIs(self.state(other)["with_versions"], True)
+        code, _, err = self.run_main(other)
+        self.assertEqual(code, 2)
+        self.assertIn(
+            "the import was started with --with-versions: "
+            "run it again with --with-versions",
+            err,
+        )
+
+    def test_state_without_versions_option_refused(self):
+        archive = make_archive(
+            self.dir,
+            files=[lib_file("root", "Docs", "a.txt", b"a", "2020-01-01T00:00:00Z")],
+        )
+        self.assertEqual(self.run_main(archive)[0], 0)
+        state = self.state(archive)
+        del state["with_versions"]
+        with open(znc.state_path_for(archive), "w", encoding="utf-8") as handle:
+            json.dump(state, handle)
+        self.fake.requests.clear()
+        code, _, err = self.run_main(archive)
+        self.assertEqual(code, 2)
+        self.assertIn("does not say whether past versions were uploaded", err)
+        self.assertEqual(self.fake.requests, [])
+
+    def test_no_versions_option_removed(self):
+        archive = make_archive(self.dir)
+        code, _, err = self.run_main(archive, "--no-versions")
+        self.assertEqual(code, 2)
+        self.assertIn("unrecognized arguments: --no-versions", err)
+        self.assertEqual(self.fake.requests, [])
 
     def test_csv_and_attachments(self):
         archive = make_archive(
@@ -706,7 +807,7 @@ class ImportTests(Base):
         )
         b_path = self.fake.file_path("d", "root", "Docs", "b.txt")
         self.fake.faults.append(Fault("PUT", b_path, 500, after=1))
-        code, _, err = self.run_main(archive, "--dest", "d")
+        code, _, err = self.run_main(archive, "--dest", "d", "--with-versions")
         self.assertEqual(code, 1)
         self.assertIn("run the same command again", err)
         state = self.state(archive)
@@ -716,7 +817,7 @@ class ImportTests(Base):
 
         self.fake.faults.clear()
         self.fake.requests.clear()
-        code, out, _ = self.run_main(archive, "--dest", "d")
+        code, out, _ = self.run_main(archive, "--dest", "d", "--with-versions")
         self.assertEqual(code, 0)
         self.assertEqual(self.puts("d", "root", "Docs", "a.txt"), [])
         methods = [(r.method, r.body) for r in self.fake.requests if r.path == b_path]

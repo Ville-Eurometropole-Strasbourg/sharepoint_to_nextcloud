@@ -113,6 +113,7 @@ class Archive:
     jobs: list
     missing: list
     undescribed: list
+    with_versions: bool
 
 
 def read_env_file(path):
@@ -261,7 +262,7 @@ def apply_shifts(uploads):
     return shifts
 
 
-def build_archive(path, manifest, sizes, no_versions):
+def build_archive(path, manifest, sizes, with_versions):
     require(isinstance(manifest, dict), "manifest.json is not an object")
     version = manifest.get("manifest_version")
     require(
@@ -330,7 +331,7 @@ def build_archive(path, manifest, sizes, no_versions):
         modified = entry.get("modified")
         no_date = kind == "list_attachment" and modified is None
         mtime = None if no_date else date(modified, f"{where}.modified")
-        versions = entry.get("versions") or []
+        versions = (entry.get("versions") or []) if with_versions else []
         require(isinstance(versions, list), f"{where}: versions is not a list")
         uploads = []
         for number, version_entry in enumerate(versions):
@@ -341,8 +342,6 @@ def build_archive(path, manifest, sizes, no_versions):
             vmtime = date(created, f"{vwhere}.created")
             label = version_entry.get("label")
             uploads.append(Upload(vpath, sizes[vpath], vmtime, str(label), created))
-        if no_versions:
-            uploads = []
         uploads.append(Upload(current, sizes[current], mtime, "current", modified))
         if kind == "library_file":
             target = folders[site] + [container] + relative.split("/")
@@ -387,10 +386,10 @@ def build_archive(path, manifest, sizes, no_versions):
         if site["parent"] is None:
             top = folders[site["slug"]] + ([library] if library else [])
             tops.append((site["slug"], top))
-    return Archive(path, sites, tops, jobs, missing, described)
+    return Archive(path, sites, tops, jobs, missing, described, with_versions)
 
 
-def open_archive(path, no_versions):
+def open_archive(path, with_versions):
     try:
         with zipfile.ZipFile(path) as archive:
             sizes = {info.filename: info.file_size for info in archive.infolist()}
@@ -403,7 +402,7 @@ def open_archive(path, no_versions):
         manifest = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         raise ArchiveError("manifest.json is not valid JSON") from None
-    return build_archive(path, manifest, sizes, no_versions)
+    return build_archive(path, manifest, sizes, with_versions)
 
 
 def name_rules(files=None):
@@ -774,6 +773,7 @@ def new_state(archive, destination):
         "state_version": STATE_VERSION,
         "archive": os.path.basename(archive.path),
         "destination": destination,
+        "with_versions": archive.with_versions,
         "complete": False,
         "in_progress": None,
         "done": [],
@@ -785,6 +785,23 @@ def new_state(archive, destination):
         "undescribed": archive.undescribed,
         "empty_sites": empty_sites(archive),
     }
+
+
+def check_state(state, destination, archive):
+    if state.get("destination") != destination:
+        raise RefusedError("the state file was made for another destination")
+    started = state.get("with_versions")
+    if not isinstance(started, bool):
+        raise RefusedError(
+            "the state file does not say whether past versions were uploaded "
+            "(made by an earlier version of this script)"
+        )
+    if started != archive.with_versions:
+        option = "with" if started else "without"
+        raise RefusedError(
+            f"the import was started {option} --with-versions: "
+            f"run it again {option} --with-versions"
+        )
 
 
 def check_account(client):
@@ -850,9 +867,8 @@ def run_check(config, archive, chunk_size):
     destination = client.file_url(config.dest)
     state = load_state(state_path_for(archive.path))
     if state is not None:
-        if state.get("destination") != destination:
-            raise RefusedError("the state file was made for another destination")
-        print("state file: present, same destination")
+        check_state(state, destination, archive)
+        print("state file: present, same destination and options")
     for slug, top in archive.tops:
         if any(is_forbidden(segment, rules) for segment in top):
             print(f"site {slug}: folder name forbidden by the server")
@@ -875,8 +891,8 @@ def run_import(config, archive, chunk_size):
     client = WebDAV(config)
     destination = client.file_url(config.dest)
     state = load_state(state_path)
-    if state is not None and state.get("destination") != destination:
-        raise RefusedError("the state file was made for another destination")
+    if state is not None:
+        check_state(state, destination, archive)
     check_account(client)
     rules = read_rules(client, config, chunk_size)
     forbidden = forbidden_jobs(archive, rules)
@@ -969,7 +985,7 @@ def parse_args(argv):
     )
     parser.add_argument("archive", nargs="?", help="archive made by sharepoint_to_zip")
     parser.add_argument("--dest", help="destination folder (default: NC_DEST)")
-    parser.add_argument("--no-versions", action="store_true")
+    parser.add_argument("--with-versions", action="store_true")
     parser.add_argument("--env-file")
     parser.add_argument("--chunk-size", type=chunk_size_arg, default=100)
     modes = parser.add_mutually_exclusive_group()
@@ -990,7 +1006,7 @@ def main(argv=None, environ=None):
     try:
         archive = None
         if args.archive is not None:
-            archive = open_archive(args.archive, args.no_versions)
+            archive = open_archive(args.archive, args.with_versions)
         chunk_size = args.chunk_size * MIB
         if args.dry_run:
             return run_dry_run(archive, chunk_size)
